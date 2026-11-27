@@ -1,0 +1,100 @@
+{
+    "experiment": "QMDST_Research_v1/Unified_Evaluation_6Q_Best_SSIM",
+    "run_id": "20261127_204836",
+    "protocol": {
+        "validation_patches": 175,
+        "validation_scenes": 5,
+        "reconstruction": "Average overlapping patch predictions",
+        "output_clipping": "[0, 1]",
+        "metrics": "metrics.metrics.psnr and metrics.metrics.ssim",
+        "shared_decoder": "C:\\Users\\admin\\OneDrive\\Documents\\Quantum ML\\MDST-Dehaze\\results\\checkpoints\\QMDST_Research_v1\\Tde.pth",
+        "training_performed": false,
+        "checkpoints_modified": false
+    },
+    "environment": {
+        "device": "cuda",
+        "gpu": "NVIDIA GeForce RTX 5060 Laptop GPU",
+        "pytorch": "2.7.1+cu128"
+    },
+    "checkpoints": {
+        "classical": {
+            "path": "C:\\Users\\admin\\OneDrive\\Documents\\Quantum ML\\MDST-Dehaze\\results\\checkpoints\\QMDST_Research_v1\\H2C_Classical\\Sen_Best_PSNR.pth",
+            "sha256": "922fc5a4f24cd19188e02e3d9f89e09e11a17d479602512b017dbf51c12ea50a"
+        },
+        "hybrid": {
+            "path": "C:\\Users\\admin\\OneDrive\\Documents\\Quantum ML\\MDST-Dehaze\\results\\checkpoints\\QMDST_Research_v1\\QH2C_Hybrid_6Q_Full_v1\\QSen_Best_SSIM.pth",
+            "sha256": "605aa644eda64d091486454751a00da4b0495bfbd9f86a576a919736aadf6e9a",
+            "quantum_parameters": 36
+        },
+        "teacher_decoder": {
+            "path": "C:\\Users\\admin\\OneDrive\\Documents\\Quantum ML\\MDST-Dehaze\\results\\checkpoints\\QMDST_Research_v1\\Tde.pth",
+            "sha256": "d45f57a52fbd385370ddea5037c18ece400df7a50128afafb50ed79584e77275"
+        }
+    },
+    "results": {
+        "classical": {
+            "model": "Classical_H2C",
+            "mean_psnr": 14.472506736689393,
+            "mean_ssim": 0.5162171814508103,
+            "evaluation_loop_seconds": 2.9641397000013967,
+            "seconds_per_patch": 0.016937941142865124,
+            "patches_per_second": 59.039052713985626,
+            "per_scene": {
+                "46.png": {
+                    "PSNR": 11.295948407865424,
+                    "SSIM": 0.4700594728535186
+                },
+                "47.png": {
+                    "PSNR": 12.622956214044185,
+                    "SSIM": 0.5005784030146051
+                },
+                "48.png": {
+                    "PSNR": 14.829732088129235,
+                    "SSIM": 0.4492908363784894
+                },
+                "49.png": {
+                    "PSNR": 17.969018084762286,
+                    "SSIM": 0.6257229536119653
+                },
+                "50.png": {
+                    "PSNR": 15.644878888645827,
+                    "SSIM": 0.5354342413954732
+                }
+            }
+        },
+        "quantum_hybrid": {
+            "model": "Quantum_Hybrid_H2C",
+            "mean_psnr": 14.177471970541763,
+            "mean_ssim": 0.5146494931804335,
+            "evaluation_loop_seconds": 4.550125900001149,
+            "seconds_per_patch": 0.02600071942857799,
+            "patches_per_second": 38.460474247527046,
+            "per_scene": {
+                "46.png": {
+                    "PSNR": 11.588442038438426,
+                    "SSIM": 0.48308286439171194
+                },
+                "47.png": {
+                    "PSNR": 11.140202110070312,
+                    "SSIM": 0.4741746091308899
+                },
+                "48.png": {
+                    "PSNR": 14.92901798228327,
+                    "SSIM": 0.4268112991943065
+                },
+                "49.png": {
+                    "PSNR": 18.15111431147587,
+                    "SSIM": 0.6323600511831141
+                },
+                "50.png": {
+                    "PSNR": 15.078583410440945,
+                    "SSIM": 0.5568186420021451
+                }
+            }
+        },
+        "hybrid_minus_classical": {
+            "delta_psnr_db": -0.29503476614763,
+            "delta_ssim": -0.001567688270376788
+        }
+    }
+}

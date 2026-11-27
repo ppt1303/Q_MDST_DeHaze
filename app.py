@@ -1,269 +1,840 @@
 # -*- coding: utf-8 -*-
-"""Q-MDST single-image comparison app. Run: streamlit run app.py"""
+"""
+Q-MDST Streamlit dashboard
+Classical H2C vs 4-Qubit QH2C vs 6-Qubit QH2C
+
+Place this file at the repository root:
+MDST-Dehaze/app.py
+
+Run with the 6Q environment:
+    .\\.venv6q\\Scripts\\python.exe -m streamlit run .\\app.py
+"""
+
+from __future__ import annotations
+
+import hashlib
 import io
 import sys
 import time
-import hashlib
+import zipfile
 from pathlib import Path
+from typing import Any
 
 import numpy as np
+import pandas as pd
 import streamlit as st
 import torch
-from PIL import Image, ImageOps
+import torch.nn.functional as F
+from PIL import Image
+
+# ---------------------------------------------------------------------
+# PROJECT PATHS
+# ---------------------------------------------------------------------
 
 ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-CLASSICAL_CKPT = ROOT / "results/checkpoints/QMDST_Research_v1/H2C_Classical/Sen_Best_PSNR.pth"
-HYBRID_CKPT = ROOT / "results/checkpoints/QMDST_Research_v1/QH2C_Hybrid_Full_v1/QSen_Best_PSNR.pth"
-DECODER_CKPT = ROOT / "results/checkpoints/QMDST_Research_v1/Tde.pth"
-TILE = 256
+EXPERIMENT = ROOT / "results" / "checkpoints" / "QMDST_Research_v1"
+
+CLASSICAL_CKPT = EXPERIMENT / "H2C_Classical" / "Sen_Best_PSNR.pth"
+DECODER_CKPT = EXPERIMENT / "Tde.pth"
+
+QUANTUM_CHECKPOINTS = {
+    "Best PSNR": {
+        "4 Qubit": EXPERIMENT / "QH2C_Hybrid_Full_v1" / "QSen_Best_PSNR.pth",
+        "6 Qubit": EXPERIMENT / "QH2C_Hybrid_6Q_Full_v1" / "QSen_Best_PSNR.pth",
+    },
+    "Best SSIM": {
+        "4 Qubit": EXPERIMENT / "QH2C_Hybrid_Full_v1" / "QSen_Best_SSIM.pth",
+        "6 Qubit": EXPERIMENT / "QH2C_Hybrid_6Q_Full_v1" / "QSen_Best_SSIM.pth",
+    },
+}
+
+# Unified validation results already measured by the user's evaluation scripts.
+# These are benchmark values on 175 validation patches / 5 scenes, not
+# metrics computed from the currently uploaded photograph.
+VALIDATION_BENCHMARKS = {
+    "Best PSNR": {
+        "Classical": {"PSNR": 14.472507, "SSIM": 0.5162171814508103},
+        "4 Qubit": {"PSNR": 14.376606, "SSIM": 0.4922007330353265},
+        "6 Qubit": {"PSNR": 14.352109, "SSIM": 0.502695943210822},
+    },
+    "Best SSIM": {
+        "Classical": {"PSNR": 14.472507, "SSIM": 0.5162171814508103},
+        "4 Qubit": {"PSNR": 13.591325, "SSIM": 0.5088081513987551},
+        "6 Qubit": {"PSNR": 14.177472, "SSIM": 0.5146489546505073},
+    },
+}
+
+PATCH_SIZE = 256
 OVERLAP = 32
-QKEY = "quantum_modulation.quantum.weights"
+ALLOWED_IMAGE_TYPES = ["png", "jpg", "jpeg", "webp"]
 
-try:
+
+# ---------------------------------------------------------------------
+# STREAMLIT PAGE + STYLE
+# ---------------------------------------------------------------------
+
+st.set_page_config(
+    page_title="Q-MDST | Dehazing Comparison",
+    page_icon="🌫️",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+st.markdown(
+    """
+    <style>
+    .stApp {
+        background:
+            radial-gradient(circle at 5% 0%, rgba(68, 145, 255, .10), transparent 27%),
+            linear-gradient(180deg, #f7faff 0%, #f4f7fc 100%);
+    }
+    .block-container {padding-top: 1.35rem; padding-bottom: 2rem; max-width: 1600px;}
+    .hero {
+        padding: 1.25rem 1.5rem;
+        border-radius: 20px;
+        background: linear-gradient(110deg, #102b55 0%, #1767b7 62%, #3a9be8 100%);
+        color: white;
+        box-shadow: 0 10px 28px rgba(20, 71, 130, .16);
+        margin-bottom: 1rem;
+    }
+    .hero h1 {font-size: 2rem; margin: 0 0 .35rem 0; color: white;}
+    .hero p {font-size: 1rem; margin: 0; color: #e7f2ff;}
+    .section-card {
+        background: rgba(255,255,255,.88);
+        border: 1px solid #dce8f8;
+        border-radius: 16px;
+        padding: 1rem 1.1rem;
+        box-shadow: 0 4px 16px rgba(25, 69, 120, .06);
+    }
+    .model-title {
+        font-size: 1.15rem;
+        font-weight: 750;
+        color: #12345c;
+        margin: .1rem 0 .55rem 0;
+    }
+    .muted {color: #64748b; font-size: .88rem;}
+    div[data-testid="stMetric"] {
+        background: white;
+        border: 1px solid #e2eaf5;
+        border-radius: 13px;
+        padding: .75rem .9rem;
+        box-shadow: 0 3px 12px rgba(25, 69, 120, .045);
+    }
+    div[data-testid="stMetricLabel"] p {font-weight: 650;}
+    .stButton > button[kind="primary"] {
+        border-radius: 12px;
+        font-weight: 750;
+        min-height: 3rem;
+        background: linear-gradient(90deg, #1769bd, #2689df);
+        border: 0;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+st.markdown(
+    """
+    <div class="hero">
+      <h1>🌫️ Q-MDST | Hệ thống so sánh khử sương mù</h1>
+      <p>Classical H2C · Quantum 4 Qubit · Quantum 6 Qubit | Một ảnh đầu vào, ba kết quả đầu ra, một bảng so sánh.</p>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
+
+# ---------------------------------------------------------------------
+# CHECKPOINT / MODEL LOADING
+# ---------------------------------------------------------------------
+
+def _load_state_dict(path: Path) -> dict:
+    if not path.is_file():
+        raise FileNotFoundError(f"Không tìm thấy checkpoint: {path}")
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(state, dict):
+        raise TypeError(f"Checkpoint không phải state_dict: {path}")
+    return state
+
+
+@st.cache_resource(show_spinner="Đang nạp Classical, 4-Qubit, 6-Qubit và decoder...")
+def load_models(checkpoint_selection: str):
+    """Load all trained encoders and the shared frozen teacher decoder once."""
     from models import DSNet
     from models.QDSNet import QDSNetEncoder
-    from metrics.metrics import psnr, ssim
-    IMPORT_ERROR = None
-except Exception as exc:
-    DSNet = QDSNetEncoder = psnr = ssim = None
-    IMPORT_ERROR = exc
-
-st.set_page_config(page_title="Q-MDST Comparison", page_icon="🌫️", layout="wide")
-st.title("Q-MDST | Classical H2C vs Quantum QH2C")
-st.caption("Single-image dehazing comparison using the project's trained checkpoints.")
-
-@st.cache_resource(show_spinner=False)
-def load_models():
-    if IMPORT_ERROR is not None:
-        raise RuntimeError(
-            "Không import được model/dependencies. Hãy chạy trong môi trường "
-            f"mdst-dehaze và kiểm tra PennyLane. Chi tiết: {IMPORT_ERROR}"
-        )
-    paths = [CLASSICAL_CKPT, HYBRID_CKPT, DECODER_CKPT]
-    missing = [str(p) for p in paths if not p.is_file()]
-    if missing:
-        raise FileNotFoundError("Thiếu checkpoint:\n" + "\n".join(missing))
-
-    def load(path):
-        obj = torch.load(path, map_location="cpu", weights_only=True)
-        if not isinstance(obj, dict):
-            raise TypeError(f"Checkpoint không phải state_dict: {path}")
-        return obj
-
-    c_state, q_state, d_state = map(load, paths)
-    if len(c_state) != 124:
-        raise RuntimeError(f"Classical checkpoint có {len(c_state)} tensors, kỳ vọng 124.")
-    if QKEY not in q_state or q_state[QKEY].numel() != 24:
-        raise RuntimeError("Quantum checkpoint không có đúng 24 circuit parameters.")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    required = [
+        CLASSICAL_CKPT,
+        DECODER_CKPT,
+        QUANTUM_CHECKPOINTS[checkpoint_selection]["4 Qubit"],
+        QUANTUM_CHECKPOINTS[checkpoint_selection]["6 Qubit"],
+    ]
+    missing = [str(p) for p in required if not p.is_file()]
+    if missing:
+        raise FileNotFoundError(
+            "Thiếu checkpoint cần thiết:\n" + "\n".join(missing)
+        )
+
+    classical_state = _load_state_dict(CLASSICAL_CKPT)
+    state_4q = _load_state_dict(QUANTUM_CHECKPOINTS[checkpoint_selection]["4 Qubit"])
+    state_6q = _load_state_dict(QUANTUM_CHECKPOINTS[checkpoint_selection]["6 Qubit"])
+    decoder_state = _load_state_dict(DECODER_CKPT)
+
+    q_key = "quantum_modulation.quantum.weights"
+    if q_key not in state_4q or state_4q[q_key].numel() != 24:
+        raise RuntimeError("Checkpoint 4-Qubit không có đúng 24 tham số quantum.")
+    if q_key not in state_6q or state_6q[q_key].numel() != 36:
+        raise RuntimeError("Checkpoint 6-Qubit không có đúng 36 tham số quantum.")
+
+    if len(classical_state) != 124:
+        raise RuntimeError(
+            f"Classical checkpoint cần 124 tensors, hiện có {len(classical_state)}."
+        )
+
     classical = DSNet.Encoder().to(device)
-    classical.load_state_dict(c_state, strict=True)
+    classical.load_state_dict(classical_state, strict=True)
     classical.eval()
 
-    quantum = QDSNetEncoder(base_dim=64, n_qubits=4, n_layers=2).to(device)
-    quantum.load_state_dict(q_state, strict=True)
-    quantum.eval()
+    hybrid_4q = QDSNetEncoder(
+        base_dim=64, n_qubits=4, n_layers=2
+    ).to(device)
+    hybrid_4q.load_state_dict(state_4q, strict=True)
+    hybrid_4q.eval()
+
+    hybrid_6q = QDSNetEncoder(
+        base_dim=64, n_qubits=6, n_layers=2
+    ).to(device)
+    hybrid_6q.load_state_dict(state_6q, strict=True)
+    hybrid_6q.eval()
 
     decoder = DSNet.Decoder().to(device)
-    decoder.load_state_dict(d_state, strict=True)
+    decoder.load_state_dict(decoder_state, strict=True)
     decoder.eval()
-    for p in decoder.parameters():
-        p.requires_grad_(False)
-    return classical, quantum, decoder, device
+    for parameter in decoder.parameters():
+        parameter.requires_grad_(False)
+
+    models = {
+        "Classical": classical,
+        "4 Qubit": hybrid_4q,
+        "6 Qubit": hybrid_6q,
+    }
+    metadata = {
+        "device": str(device),
+        "gpu": torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU",
+        "checkpoint_selection": checkpoint_selection,
+        "quantum_parameters": {"4 Qubit": 24, "6 Qubit": 36},
+    }
+    return device, models, decoder, metadata
 
 
-def to_tensor(pil):
-    arr = np.asarray(ImageOps.exif_transpose(pil).convert("RGB"), dtype=np.uint8).copy()
-    return torch.from_numpy(arr).permute(2, 0, 1).float().div(255).unsqueeze(0)
+# ---------------------------------------------------------------------
+# IMAGE INFERENCE
+# ---------------------------------------------------------------------
+
+def _decoder_forward(encoder, decoder, patch: torch.Tensor) -> torch.Tensor:
+    """
+    QDSNetEncoder / DSNet.Encoder produce encoder features.
+    The DSNet decoder consumes those features.
+    """
+    features = encoder(patch)
+
+    if isinstance(features, (tuple, list)):
+        try:
+            prediction = decoder(*features)
+        except TypeError as first_error:
+            # Compatibility fallback for implementations accepting a feature list.
+            try:
+                prediction = decoder(features)
+            except TypeError:
+                raise first_error
+    elif isinstance(features, dict):
+        prediction = decoder(features)
+    else:
+        prediction = decoder(features)
+
+    if isinstance(prediction, dict):
+        for key in ("out", "image", "prediction", "pred"):
+            if key in prediction and torch.is_tensor(prediction[key]):
+                prediction = prediction[key]
+                break
+
+    if isinstance(prediction, (tuple, list)):
+        image_tensors = [
+            item for item in prediction
+            if torch.is_tensor(item) and item.ndim == 4
+        ]
+        if not image_tensors:
+            raise RuntimeError("Decoder không trả về tensor ảnh 4 chiều.")
+        prediction = image_tensors[-1]
+
+    if not torch.is_tensor(prediction) or prediction.ndim != 4:
+        raise RuntimeError("Đầu ra decoder không có dạng [N,C,H,W].")
+
+    return prediction.clamp(0.0, 1.0)
 
 
-def starts(length):
-    if length <= TILE:
+def _tile_starts(length: int, patch_size: int, stride: int) -> list[int]:
+    if length <= patch_size:
         return [0]
-    stride = TILE - OVERLAP
-    values = list(range(0, length - TILE + 1, stride))
-    if values[-1] != length - TILE:
-        values.append(length - TILE)
-    return values
+    starts = list(range(0, length - patch_size + 1, stride))
+    last = length - patch_size
+    if starts[-1] != last:
+        starts.append(last)
+    return starts
 
 
-def sync(device):
-    if device.type == "cuda":
-        torch.cuda.synchronize(device)
+@torch.inference_mode()
+def dehaze_image(
+    image_rgb: Image.Image,
+    encoder,
+    decoder,
+    device: torch.device,
+) -> np.ndarray:
+    """
+    Full-resolution tiled inference.
+    Training/inference patch size: 256x256.
+    Adjacent patches overlap by 32 pixels; overlapping predictions are averaged.
+    """
+    image_rgb = image_rgb.convert("RGB")
+    array = np.asarray(image_rgb, dtype=np.float32) / 255.0
+    tensor = torch.from_numpy(array).permute(2, 0, 1).unsqueeze(0).to(device)
+
+    _, _, original_h, original_w = tensor.shape
+    pad_h = max(0, PATCH_SIZE - original_h)
+    pad_w = max(0, PATCH_SIZE - original_w)
+    if pad_h or pad_w:
+        tensor = F.pad(tensor, (0, pad_w, 0, pad_h), mode="replicate")
+
+    _, _, height, width = tensor.shape
+    stride = PATCH_SIZE - OVERLAP
+    ys = _tile_starts(height, PATCH_SIZE, stride)
+    xs = _tile_starts(width, PATCH_SIZE, stride)
+
+    output_sum = torch.zeros_like(tensor)
+    weight_sum = torch.zeros(
+        (1, 1, height, width), dtype=tensor.dtype, device=device
+    )
+
+    for top in ys:
+        for left in xs:
+            patch = tensor[
+                :, :, top:top + PATCH_SIZE, left:left + PATCH_SIZE
+            ]
+            restored = _decoder_forward(encoder, decoder, patch)
+
+            if restored.shape[-2:] != (PATCH_SIZE, PATCH_SIZE):
+                restored = F.interpolate(
+                    restored,
+                    size=(PATCH_SIZE, PATCH_SIZE),
+                    mode="bilinear",
+                    align_corners=False,
+                )
+
+            output_sum[
+                :, :, top:top + PATCH_SIZE, left:left + PATCH_SIZE
+            ] += restored
+            weight_sum[
+                :, :, top:top + PATCH_SIZE, left:left + PATCH_SIZE
+            ] += 1.0
+
+    output = output_sum / weight_sum.clamp_min(1.0)
+    output = output[:, :, :original_h, :original_w]
+    output = output.squeeze(0).permute(1, 2, 0).detach().cpu().numpy()
+    return np.clip(output, 0.0, 1.0)
 
 
-def infer(encoder, decoder, tensor, device, progress):
-    _, channels, h, w = tensor.shape
-    if channels != 3:
-        raise ValueError("Ảnh đầu vào phải là RGB.")
-    ph, pw = max(h, TILE), max(w, TILE)
-    yi = torch.arange(ph).clamp(max=h - 1)
-    xi = torch.arange(pw).clamp(max=w - 1)
-    padded = tensor.index_select(2, yi).index_select(3, xi)
-
-    coords = [(y, x) for y in starts(ph) for x in starts(pw)]
-    y0, x0 = coords[0]
-    warm = padded[:, :, y0:y0 + TILE, x0:x0 + TILE].to(device)
-    with torch.inference_mode():
-        f, s1, s2 = encoder(warm)
-        decoder(f, s1, s2)
-    sync(device)
-
-    canvas = torch.zeros((3, ph, pw))
-    count = torch.zeros((1, ph, pw))
-    sync(device)
-    t0 = time.perf_counter()
-    with torch.inference_mode():
-        for i, (y, x) in enumerate(coords, 1):
-            tile = padded[:, :, y:y + TILE, x:x + TILE].to(device)
-            f, s1, s2 = encoder(tile)
-            out = decoder(f, s1, s2)
-            if tuple(out.shape[-2:]) != (TILE, TILE):
-                raise RuntimeError(f"Decoder output shape unexpected: {tuple(out.shape)}")
-            pred = out[0].float().cpu().clamp(0, 1)
-            canvas[:, y:y + TILE, x:x + TILE] += pred
-            count[:, y:y + TILE, x:x + TILE] += 1
-            progress.progress(i / len(coords), text=f"Tile {i}/{len(coords)}")
-    sync(device)
-    elapsed = time.perf_counter() - t0
-
-    if torch.any(count == 0):
-        raise RuntimeError("Có pixel chưa được phủ bởi các tile.")
-    result = (canvas / count)[:, :h, :w].clamp(0, 1)
-    arr = (result.permute(1, 2, 0).numpy() * 255).round().astype(np.uint8)
-    return Image.fromarray(arr), elapsed, len(coords)
+def to_pil(array: np.ndarray) -> Image.Image:
+    array_u8 = np.clip(array * 255.0, 0, 255).round().astype(np.uint8)
+    return Image.fromarray(array_u8, mode="RGB")
 
 
-def as_float(pil):
-    return np.asarray(pil.convert("RGB"), dtype=np.float32) / 255.0
+# ---------------------------------------------------------------------
+# METRICS AND COMPARISON
+# ---------------------------------------------------------------------
+
+def calculate_metrics(reference: Image.Image, prediction: np.ndarray) -> dict[str, float]:
+    """
+    Full-resolution RGB PSNR/SSIM, float range [0,1].
+    Prefer the project's own metrics.metrics functions so the app follows
+    the same metric implementation as the existing evaluation scripts.
+    Fall back to scikit-image if the project metric module is unavailable.
+    """
+    ref = np.asarray(reference.convert("RGB"), dtype=np.float32) / 255.0
+    pred = np.asarray(prediction, dtype=np.float32)
+    if ref.shape != pred.shape:
+        raise ValueError(
+            "Ảnh clear tham chiếu và ảnh kết quả phải có cùng kích thước."
+        )
+
+    ref_tensor = torch.from_numpy(ref).permute(2, 0, 1).unsqueeze(0)
+    pred_tensor = torch.from_numpy(pred).permute(2, 0, 1).unsqueeze(0)
+
+    try:
+        from metrics.metrics import psnr as project_psnr, ssim as project_ssim
+
+        p_value = project_psnr(pred_tensor, ref_tensor)
+        s_value = project_ssim(pred_tensor, ref_tensor)
+
+        if torch.is_tensor(p_value):
+            p_value = p_value.detach().cpu().mean().item()
+        if torch.is_tensor(s_value):
+            s_value = s_value.detach().cpu().mean().item()
+
+        return {"PSNR": float(p_value), "SSIM": float(s_value)}
+
+    except (ImportError, TypeError, ValueError, RuntimeError, AttributeError):
+        from skimage.metrics import (
+            peak_signal_noise_ratio,
+            structural_similarity,
+        )
+
+        return {
+            "PSNR": float(
+                peak_signal_noise_ratio(ref, pred, data_range=1.0)
+            ),
+            "SSIM": float(
+                structural_similarity(
+                    ref, pred, data_range=1.0, channel_axis=2
+                )
+            ),
+        }
 
 
-def png(pil):
-    b = io.BytesIO()
-    pil.save(b, format="PNG")
-    return b.getvalue()
+def percentage_change(value: float, baseline: float) -> float:
+    if baseline == 0:
+        return float("nan")
+    return (value - baseline) / abs(baseline) * 100.0
 
+
+def format_change(value: float) -> str:
+    if not np.isfinite(value):
+        return "N/A"
+    arrow = "↑" if value > 0 else ("↓" if value < 0 else "→")
+    return f"{value:+.2f}% {arrow}"
+
+
+def make_comparison_rows(metric_values: dict[str, dict[str, float]]) -> pd.DataFrame:
+    baseline = metric_values["Classical"]
+    rows = []
+    for model_name in ("Classical", "4 Qubit", "6 Qubit"):
+        values = metric_values[model_name]
+        if model_name == "Classical":
+            psnr_delta = 0.0
+            ssim_delta = 0.0
+        else:
+            psnr_delta = percentage_change(values["PSNR"], baseline["PSNR"])
+            ssim_delta = percentage_change(values["SSIM"], baseline["SSIM"])
+
+        rows.append({
+            "Mô hình": model_name,
+            "PSNR (dB)": values["PSNR"],
+            "SSIM": values["SSIM"],
+            "PSNR so với Classical": (
+                "Mốc chuẩn" if model_name == "Classical"
+                else format_change(psnr_delta)
+            ),
+            "SSIM so với Classical": (
+                "Mốc chuẩn" if model_name == "Classical"
+                else format_change(ssim_delta)
+            ),
+            "Δ PSNR (%)": psnr_delta,
+            "Δ SSIM (%)": ssim_delta,
+        })
+    return pd.DataFrame(rows)
+
+
+def image_bytes(image: Image.Image, image_format: str = "PNG") -> bytes:
+    buffer = io.BytesIO()
+    image.save(buffer, format=image_format)
+    return buffer.getvalue()
+
+
+# ---------------------------------------------------------------------
+# SIDEBAR
+# ---------------------------------------------------------------------
 
 with st.sidebar:
-    st.subheader("Model configuration")
-    st.write("Classical: `DSNet.Encoder`")
-    st.write("Quantum: `QDSNetEncoder`")
-    st.write("Shared decoder: `Tde.pth` (frozen)")
-    st.write("Circuit: 4 qubits · 2 layers · 24 parameters")
+    st.markdown("## ⚙️ Cấu hình")
+    checkpoint_selection = st.selectbox(
+        "Checkpoint Quantum",
+        ["Best PSNR", "Best SSIM"],
+        index=0,
+        help="Chọn cùng tiêu chí checkpoint cho cả 4-Qubit và 6-Qubit.",
+    )
+    st.caption(
+        "Classical sử dụng checkpoint Sen_Best_PSNR.pth hiện có."
+    )
     st.divider()
-    st.write("Tile: 256 × 256")
-    st.write("Overlap: 32 px, predictions averaged")
-    st.write("Input: RGB ToTensor [0, 1], no ImageNet normalization")
-    st.caption("Inference only. No training or checkpoint writes.")
+    st.markdown("### 🧠 Kiến trúc")
+    st.write("**Classical:** DSNet Encoder + Teacher Decoder")
+    st.write("**4 Qubit:** 4 qubits · 2 variational layers · 24 tham số")
+    st.write("**6 Qubit:** 6 qubits · 2 variational layers · 36 tham số")
+    st.divider()
+    st.markdown("### 🧩 Xử lý ảnh")
+    st.write(f"Patch: **{PATCH_SIZE} × {PATCH_SIZE}**")
+    st.write(f"Overlap: **{OVERLAP} px**")
+    st.write("Ghép vùng chồng lấp bằng phép lấy trung bình.")
+    st.caption("Ứng dụng chỉ inference, không huấn luyện và không ghi đè checkpoint.")
 
-u1, u2 = st.columns(2)
-with u1:
-    source_file = st.file_uploader("Upload hazy image", type=["png", "jpg", "jpeg", "webp", "bmp"])
-with u2:
-    gt_file = st.file_uploader("Optional: upload clear Ground Truth", type=["png", "jpg", "jpeg", "webp", "bmp"])
 
-if source_file is None:
-    st.info("Tải ảnh sương mù lên để chạy Classical H2C và Quantum QH2C.")
-    st.stop()
+# ---------------------------------------------------------------------
+# INPUT AREA
+# ---------------------------------------------------------------------
 
-try:
-    source = ImageOps.exif_transpose(Image.open(io.BytesIO(source_file.getvalue()))).convert("RGB")
-except Exception as exc:
-    st.error(f"Không đọc được ảnh: {exc}")
-    st.stop()
+left_input, right_input = st.columns([1.15, 1])
 
-fingerprint = hashlib.sha256(source_file.getvalue()).hexdigest()
-if st.session_state.get("input_hash") != fingerprint:
-    st.session_state["input_hash"] = fingerprint
-    st.session_state.pop("results", None)
+with left_input:
+    st.markdown("### 1. Ảnh sương đầu vào")
+    hazy_file = st.file_uploader(
+        "Tải ảnh bị sương mù",
+        type=ALLOWED_IMAGE_TYPES,
+        key="hazy_upload",
+    )
 
-reference = None
-if gt_file is not None:
-    reference = ImageOps.exif_transpose(Image.open(io.BytesIO(gt_file.getvalue()))).convert("RGB")
-    if reference.size != source.size:
-        st.error("Ground Truth phải có cùng kích thước với ảnh đầu vào.")
-        reference = None
+with right_input:
+    st.markdown("### 2. Ảnh clear tham chiếu (không bắt buộc)")
+    clear_file = st.file_uploader(
+        "Tải ảnh gốc không có sương để tính PSNR / SSIM",
+        type=ALLOWED_IMAGE_TYPES,
+        key="clear_upload",
+    )
 
-a, b = st.columns([1.4, 1])
-with a:
-    st.image(source, caption="Hazy input", use_container_width=True)
-with b:
-    st.subheader("Image information")
-    st.metric("Resolution", f"{source.width} × {source.height}")
-    st.metric("Pixels", f"{source.width * source.height:,}")
-    st.caption("Ảnh nhỏ hơn 256 px sẽ được edge-pad, sau đó crop về kích thước gốc.")
+hazy_image = None
+clear_image = None
+hazy_bytes = None
 
-if st.button("Run both models", type="primary", use_container_width=True):
+if hazy_file is not None:
+    hazy_bytes = hazy_file.getvalue()
+    hazy_image = Image.open(io.BytesIO(hazy_bytes)).convert("RGB")
+    st.image(
+        hazy_image,
+        caption=f"Ảnh đầu vào · {hazy_image.width} × {hazy_image.height}",
+        use_container_width=True,
+    )
+
+if clear_file is not None:
+    clear_image = Image.open(io.BytesIO(clear_file.getvalue())).convert("RGB")
+    st.caption(
+        f"Ảnh clear tham chiếu: {clear_image.width} × {clear_image.height}"
+    )
+
+run_button = st.button(
+    "🚀 Khử sương bằng cả 3 mô hình",
+    type="primary",
+    use_container_width=True,
+    disabled=(hazy_image is None),
+)
+
+if run_button and hazy_image is not None:
     try:
-        with st.spinner("Loading checkpoints..."):
-            classical, quantum, decoder, device = load_models()
-        st.success(f"Models loaded on {device}" + (f" · {torch.cuda.get_device_name(0)}" if device.type == "cuda" else ""))
-        tensor = to_tensor(source)
+        device, models, decoder, metadata = load_models(checkpoint_selection)
 
-        st.markdown("### Classical H2C")
-        pc = st.progress(0)
-        out_c, time_c, tiles_c = infer(classical, decoder, tensor, device, pc)
+        st.info(
+            f"Thiết bị: **{metadata['device']}** · "
+            f"GPU: **{metadata['gpu']}** · "
+            f"Checkpoint Quantum: **{checkpoint_selection}**"
+        )
 
-        st.markdown("### Quantum-Hybrid QH2C")
-        pq = st.progress(0)
-        out_q, time_q, tiles_q = infer(quantum, decoder, tensor, device, pq)
+        predictions: dict[str, np.ndarray] = {}
+        inference_times: dict[str, float] = {}
 
-        st.session_state["results"] = {
-            "classical": out_c, "quantum": out_q,
-            "time_c": time_c, "time_q": time_q,
-            "tiles_c": tiles_c, "tiles_q": tiles_q,
+        progress = st.progress(0, text="Đang chuẩn bị mô hình...")
+        model_order = ["Classical", "4 Qubit", "6 Qubit"]
+
+        for index, model_name in enumerate(model_order):
+            progress.progress(
+                index / len(model_order),
+                text=f"Đang khử sương bằng mô hình {model_name}...",
+            )
+            start_time = time.perf_counter()
+            predictions[model_name] = dehaze_image(
+                hazy_image, models[model_name], decoder, device
+            )
+            inference_times[model_name] = time.perf_counter() - start_time
+
+        progress.progress(1.0, text="Hoàn tất khử sương!")
+
+        result_hash = hashlib.sha256(hazy_bytes).hexdigest()
+        st.session_state["qmdst_results"] = {
+            "input_hash": result_hash,
+            "checkpoint_selection": checkpoint_selection,
+            "predictions": predictions,
+            "inference_times": inference_times,
+            "metadata": metadata,
         }
+        st.success("Đã chạy xong cả ba mô hình. Checkpoint gốc được giữ nguyên.")
+
     except Exception as exc:
-        st.error(f"Inference failed: {exc}")
+        st.error(f"Không thể chạy inference: {exc}")
         st.exception(exc)
 
-results = st.session_state.get("results")
-if results:
-    out_c, out_q = results["classical"], results["quantum"]
-    st.divider()
-    st.header("Dehazing outputs")
-    c1, c2 = st.columns(2)
-    with c1:
-        st.subheader("Classical H2C")
-        st.image(out_c, use_container_width=True)
-        st.download_button("Download Classical PNG", png(out_c), "QMDST_Classical_H2C.png", "image/png", use_container_width=True)
-    with c2:
-        st.subheader("Quantum-Hybrid QH2C")
-        st.image(out_q, use_container_width=True)
-        st.download_button("Download Quantum PNG", png(out_q), "QMDST_Quantum_QH2C.png", "image/png", use_container_width=True)
 
-    st.header("Performance comparison")
-    m1, m2, m3 = st.columns(3)
-    m1.metric("Classical inference", f"{results['time_c']:.3f} s", f"{results['tiles_c']} tiles")
-    m2.metric("Quantum inference", f"{results['time_q']:.3f} s", f"{results['tiles_q']} tiles")
-    pct = (results["time_q"] / results["time_c"] - 1) * 100 if results["time_c"] else 0
-    m3.metric("Quantum time vs Classical", f"{pct:+.1f}%", "positive = slower", delta_color="inverse")
+# ---------------------------------------------------------------------
+# RESULTS
+# ---------------------------------------------------------------------
 
-    if reference is not None:
-        try:
-            ref = as_float(reference)
-            c_psnr, c_ssim = float(psnr(as_float(out_c), ref)), float(ssim(as_float(out_c), ref))
-            q_psnr, q_ssim = float(psnr(as_float(out_q), ref)), float(ssim(as_float(out_q), ref))
-            st.header("Reference-based quality metrics")
-            k1, k2, k3, k4 = st.columns(4)
-            k1.metric("Classical PSNR", f"{c_psnr:.4f} dB")
-            k2.metric("Quantum PSNR", f"{q_psnr:.4f} dB", f"{q_psnr-c_psnr:+.4f} dB")
-            k3.metric("Classical SSIM", f"{c_ssim:.6f}")
-            k4.metric("Quantum SSIM", f"{q_ssim:.6f}", f"{q_ssim-c_ssim:+.6f}")
-        except Exception as exc:
-            st.error(f"Không tính được PSNR/SSIM: {exc}")
+saved = st.session_state.get("qmdst_results")
+current_hash = (
+    hashlib.sha256(hazy_bytes).hexdigest()
+    if hazy_bytes is not None else None
+)
+
+if saved and current_hash == saved["input_hash"]:
+    if checkpoint_selection != saved["checkpoint_selection"]:
+        st.warning(
+            "Bạn vừa đổi loại checkpoint. Nhấn nút chạy lại để tạo kết quả "
+            "tương ứng với lựa chọn mới."
+        )
     else:
-        st.info("Chưa có Ground Truth: chỉ so sánh hình ảnh và thời gian. PSNR/SSIM không được tính.")
+        predictions = saved["predictions"]
+        inference_times = saved["inference_times"]
 
-    diff = np.abs(np.asarray(out_c, dtype=np.int16) - np.asarray(out_q, dtype=np.int16)).astype(np.uint8)
-    st.subheader("Absolute difference")
-    st.image(diff, caption="|Classical output − Quantum output|", use_container_width=True)
+        st.divider()
+        st.markdown("## 🖼️ Kết quả khử sương")
 
-    st.caption(
-        "Lưu ý phương pháp: giao diện xử lý ảnh đơn bằng tile 256×256, overlap 32 px "
-        "và lấy trung bình vùng chồng lấp. Đây là chế độ demo ảnh đơn, không thay thế "
-        "benchmark 175 validation patches / 5 scenes trong evaluate_H2C_vs_QH2C.py."
+        display_columns = st.columns(4, gap="medium")
+        display_items = [
+            ("Ảnh sương đầu vào", hazy_image, None),
+            ("Classical", to_pil(predictions["Classical"]), "Mốc chuẩn"),
+            ("4 Qubit", to_pil(predictions["4 Qubit"]), "24 quantum parameters"),
+            ("6 Qubit", to_pil(predictions["6 Qubit"]), "36 quantum parameters"),
+        ]
+
+        for col, (title, image, note) in zip(display_columns, display_items):
+            with col:
+                st.markdown(f'<div class="model-title">{title}</div>', unsafe_allow_html=True)
+                st.image(image, use_container_width=True)
+                if note:
+                    st.caption(note)
+                if title in inference_times:
+                    st.caption(f"Thời gian: {inference_times[title]:.3f} giây")
+
+        st.markdown("### ⬇️ Tải ảnh kết quả")
+        download_cols = st.columns(3)
+        for col, model_name in zip(download_cols, ("Classical", "4 Qubit", "6 Qubit")):
+            with col:
+                pil_output = to_pil(predictions[model_name])
+                st.download_button(
+                    f"Tải ảnh {model_name}",
+                    data=image_bytes(pil_output),
+                    file_name=f"QMDST_{model_name.replace(' ', '_')}.png",
+                    mime="image/png",
+                    use_container_width=True,
+                )
+
+        # Actual image metrics if a clear reference was supplied.
+        actual_metrics = None
+        if clear_image is not None:
+            if clear_image.size != hazy_image.size:
+                st.warning(
+                    "Ảnh clear tham chiếu và ảnh sương không cùng kích thước. "
+                    "Để tránh tính chỉ số trên hai ảnh không tương ứng, ứng dụng "
+                    "không tự động kéo giãn ảnh tham chiếu."
+                )
+            else:
+                try:
+                    actual_metrics = {
+                        name: calculate_metrics(clear_image, predictions[name])
+                        for name in ("Classical", "4 Qubit", "6 Qubit")
+                    }
+                except Exception as exc:
+                    st.error(f"Không tính được PSNR / SSIM: {exc}")
+
+        st.divider()
+        st.markdown("## 📊 So sánh PSNR và SSIM")
+
+        if actual_metrics is not None:
+            metric_values = actual_metrics
+            st.success(
+                "Đang hiển thị chỉ số tính trực tiếp trên ảnh bạn vừa tải lên "
+                "và ảnh clear tham chiếu."
+            )
+            metric_source_label = "Ảnh hiện tại"
+        else:
+            metric_values = VALIDATION_BENCHMARKS[checkpoint_selection]
+            st.info(
+                "Chưa có ảnh clear tham chiếu cùng kích thước. Bảng dưới sử dụng "
+                "benchmark validation đã đo trước đó trên 175 patches / 5 scenes, "
+                "không phải chỉ số riêng của ảnh vừa tải lên."
+            )
+            metric_source_label = "Validation benchmark"
+
+        comparison = make_comparison_rows(metric_values)
+
+        metric_cols = st.columns(3)
+        for col, model_name in zip(
+            metric_cols, ("Classical", "4 Qubit", "6 Qubit")
+        ):
+            with col:
+                values = metric_values[model_name]
+                st.markdown(f"**{model_name}**")
+                st.metric("PSNR (dB)", f"{values['PSNR']:.6f}")
+                st.metric("SSIM", f"{values['SSIM']:.6f}")
+
+        st.markdown("### Bảng so sánh với Classical")
+        visible_table = comparison[
+            [
+                "Mô hình",
+                "PSNR (dB)",
+                "SSIM",
+                "PSNR so với Classical",
+                "SSIM so với Classical",
+            ]
+        ].copy()
+        st.dataframe(
+            visible_table,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "PSNR (dB)": st.column_config.NumberColumn(format="%.6f"),
+                "SSIM": st.column_config.NumberColumn(format="%.6f"),
+            },
+        )
+
+        st.caption(
+            f"Nguồn chỉ số: {metric_source_label}. "
+            "Phần trăm = (giá trị mô hình − Classical) / |Classical| × 100."
+        )
+        st.caption(
+            "Lưu ý: phần trăm PSNR là thay đổi tương đối của giá trị PSNR tính bằng dB, "
+            "không đồng nghĩa với phần trăm giảm sai số MSE."
+        )
+
+        # Charts
+        try:
+            import plotly.express as px
+
+            chart_left, chart_right = st.columns(2)
+            chart_df = pd.DataFrame([
+                {"Mô hình": name, "Chỉ số": "PSNR (dB)", "Giá trị": metric_values[name]["PSNR"]}
+                for name in ("Classical", "4 Qubit", "6 Qubit")
+            ] + [
+                {"Mô hình": name, "Chỉ số": "SSIM", "Giá trị": metric_values[name]["SSIM"]}
+                for name in ("Classical", "4 Qubit", "6 Qubit")
+            ])
+
+            with chart_left:
+                psnr_df = chart_df[chart_df["Chỉ số"] == "PSNR (dB)"]
+                fig_psnr = px.bar(
+                    psnr_df,
+                    x="Mô hình",
+                    y="Giá trị",
+                    color="Mô hình",
+                    text_auto=".4f",
+                    title="So sánh PSNR",
+                )
+                fig_psnr.update_layout(
+                    showlegend=False,
+                    yaxis_title="PSNR (dB)",
+                    xaxis_title="",
+                    margin=dict(l=10, r=10, t=55, b=10),
+                )
+                st.plotly_chart(fig_psnr, use_container_width=True)
+
+            with chart_right:
+                ssim_df = chart_df[chart_df["Chỉ số"] == "SSIM"]
+                fig_ssim = px.bar(
+                    ssim_df,
+                    x="Mô hình",
+                    y="Giá trị",
+                    color="Mô hình",
+                    text_auto=".4f",
+                    title="So sánh SSIM",
+                )
+                fig_ssim.update_layout(
+                    showlegend=False,
+                    yaxis_title="SSIM",
+                    xaxis_title="",
+                    yaxis=dict(range=[0, 1]),
+                    margin=dict(l=10, r=10, t=55, b=10),
+                )
+                st.plotly_chart(fig_ssim, use_container_width=True)
+
+        except ImportError:
+            st.caption("Cài plotly để hiển thị biểu đồ so sánh.")
+
+        # Per-model percentage deltas.
+        baseline = metric_values["Classical"]
+        delta_rows = []
+        for name in ("4 Qubit", "6 Qubit"):
+            p = percentage_change(metric_values[name]["PSNR"], baseline["PSNR"])
+            s = percentage_change(metric_values[name]["SSIM"], baseline["SSIM"])
+            delta_rows.append({
+                "Mô hình": name,
+                "PSNR so với Classical": format_change(p),
+                "SSIM so với Classical": format_change(s),
+            })
+
+        st.markdown("### 🔎 Mức tăng / giảm so với Classical")
+        st.dataframe(
+            pd.DataFrame(delta_rows),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        # Package outputs for one-click download.
+        zip_buffer = io.BytesIO()
+        with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr(
+                "input_hazy.png",
+                image_bytes(hazy_image),
+            )
+            for name in ("Classical", "4 Qubit", "6 Qubit"):
+                archive.writestr(
+                    f"{name.replace(' ', '_')}.png",
+                    image_bytes(to_pil(predictions[name])),
+                )
+            archive.writestr(
+                "comparison.csv",
+                comparison.to_csv(index=False).encode("utf-8-sig"),
+            )
+            archive.writestr(
+                "checkpoint_selection.txt",
+                (
+                    f"Quantum checkpoint selection: {checkpoint_selection}\n"
+                    f"Metrics source: {metric_source_label}\n"
+                    f"Device: {saved['metadata']['device']}\n"
+                    f"GPU: {saved['metadata']['gpu']}\n"
+                ).encode("utf-8"),
+            )
+
+        st.download_button(
+            "📦 Tải toàn bộ kết quả (ảnh + bảng CSV)",
+            data=zip_buffer.getvalue(),
+            file_name="QMDST_3_Model_Comparison.zip",
+            mime="application/zip",
+            use_container_width=True,
+        )
+
+else:
+    st.markdown(
+        """
+        <div class="section-card">
+          <h3 style="color:#12345c;margin-top:0">Cách sử dụng</h3>
+          <ol>
+            <li>Tải lên một ảnh bị sương mù.</li>
+            <li>(Không bắt buộc) Tải ảnh clear tương ứng để tính PSNR và SSIM trực tiếp.</li>
+            <li>Chọn checkpoint Best PSNR hoặc Best SSIM.</li>
+            <li>Nhấn <b>Khử sương bằng cả 3 mô hình</b>.</li>
+            <li>Xem ba ảnh đầu ra, bảng chỉ số, phần trăm tăng/giảm và tải kết quả.</li>
+          </ol>
+          <p class="muted">
+            Nếu không có ảnh clear tham chiếu, ứng dụng vẫn khử sương bình thường
+            và hiển thị benchmark validation đã có; không tự bịa PSNR / SSIM cho
+            ảnh đầu vào.
+          </p>
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
+
+st.divider()
+st.caption(
+    "Q-MDST Research · Inference only · Shared frozen Teacher Decoder · "
+    "Classical / 4-Qubit / 6-Qubit"
+)
